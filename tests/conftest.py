@@ -228,3 +228,16 @@ def alarm(alarm_code: int, *, timestamp: datetime | None = None) -> dict[str, An
         timestamp=timestamp,
         msgId="1",
     )
+
+
+def kiot_event(
+    event: str, args: list[Any], *, time: int = 1795098018
+) -> dict[str, Any]:
+    """Build a kiot push event with a synthetic device ID."""
+    return {
+        "cmd": "event",
+        "time": time,
+        "msg_id": 16,
+        "body": {"service": "lock_service", "event": event, "args": args},
+        "did": WIFI_ID,
+    }

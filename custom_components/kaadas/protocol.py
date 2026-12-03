@@ -1,48 +1,31 @@
-"""Decoding of Kaadas MQTT push messages.
-
-This module has no Home Assistant dependencies so the protocol can be tested
-in isolation.
-"""
+"""Decode Kaadas MQTT push messages into protocol-independent lock events."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import re
 from typing import Any
 
 TOPIC_RPC_REPLY = "/{uid}/rpc/reply"
 TOPIC_APP_DOWN = "/kiot/{uid}/app/down"
 
-RECORD_CODE_LOCKED = 1
-RECORD_CODE_UNLOCKED = 2
-# Lock records only mean "bolt thrown" when reported with this source.
-RECORD_SOURCE_LOCKED = 0
-
-ALARM_CODE_DOORBELL = 96
-# Someone has stayed in front of the door for a long time.
-ALARM_CODE_LOITERING = 112
-
 NO_ERROR_CODE = "00000000"
 
-UNLOCK_METHODS: dict[int, str] = {
+_KIOT_UNLOCK_METHODS = {
     4: "fingerprint",
     7: "face",
-    8: "visitor",
-    9: "mechanical_key",
+    9: "mechanical_opening",
     10: "open_button",
 }
-UNLOCK_METHOD_OTHER = "other"
+_WFEVENT_UNLOCK_METHODS = {**_KIOT_UNLOCK_METHODS, 8: "visitor"}
+_DECIMAL_INTEGER = re.compile(r"[+-]?[0-9]+")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class KaadasMessage:
-    """Fields common to every lock event.
-
-    device_id is the Wi-Fi module ID (wfId), present in every observed
-    message. lock_id is not a stable identifier: status reports carry the
-    lock body ID while records carry the Wi-Fi module ID.
-    """
+class DeviceMetadata:
+    """Identity and timestamp shared by notifications and status reports."""
 
     device_id: str | None
     lock_id: str | None
@@ -51,62 +34,68 @@ class KaadasMessage:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class LockInfo(KaadasMessage):
-    """Periodic status report sent when the lock wakes up."""
+class KaadasMessage(DeviceMetadata):
+    """Base of messages that report a known operation, status or notification."""
 
-    serial_number: str | None
-    model: str | None
-    error_code: str | None
-    rssi: int | None
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Unlock(KaadasMessage):
+    """The bolt was retracted."""
+
+    method: str
+    method_code: int | None
+    user_id: int | None = None
+    user_name: str | None = None
+    credential_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Lock(KaadasMessage):
+    """The bolt was thrown."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Doorbell(KaadasMessage):
+    """The doorbell was pressed."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Loitering(KaadasMessage):
+    """Someone stayed in front of the door for a long time."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LowBackupBattery(KaadasMessage):
+    """The lock reported a low backup battery."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Alarm(KaadasMessage):
+    """A wfevent alarm without a dedicated notification type."""
+
+    alarm_code: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LockStatus(KaadasMessage):
+    """A partial report of the lock's identity and status."""
+
+    serial_number: str | None = None
+    model: str | None = None
+    error_code: str | None = None
+    rssi: int | None = None
     battery: int | None = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class LockRecord(KaadasMessage):
-    """Lock or unlock operation."""
+LockEvent = Unlock | Doorbell | Loitering | LowBackupBattery | Alarm
 
-    event_code: int | None
-    event_source: int | None
-    user_id: int | None
-    user_name: str | None
-    credential_name: str | None
-
-    @property
-    def is_lock(self) -> bool:
-        """Return whether the record reports the bolt being thrown."""
-        return (
-            self.event_code == RECORD_CODE_LOCKED
-            and self.event_source == RECORD_SOURCE_LOCKED
-        )
-
-    @property
-    def is_unlock(self) -> bool:
-        """Return whether the record reports an unlock."""
-        return self.event_code == RECORD_CODE_UNLOCKED
-
-    @property
-    def unlock_method(self) -> str:
-        """Return the unlock method name, or "other" for unknown sources."""
-        if self.event_source is None:
-            return UNLOCK_METHOD_OTHER
-        return UNLOCK_METHODS.get(self.event_source, UNLOCK_METHOD_OTHER)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class LockAlarm(KaadasMessage):
-    """Alarm raised by the lock, including doorbell presses and loitering."""
-
-    alarm_code: int | None
-
-    @property
-    def is_doorbell(self) -> bool:
-        """Return whether the alarm is a doorbell press."""
-        return self.alarm_code == ALARM_CODE_DOORBELL
-
-    @property
-    def is_loitering(self) -> bool:
-        """Return whether the alarm reports someone loitering at the door."""
-        return self.alarm_code == ALARM_CODE_LOITERING
+_WFEVENT_NOTIFICATIONS = {
+    # Alarm 16 matched the official app's "小电池电量低" (low backup battery)
+    # prompt on the front-door lock on 2026-11-21 at 18:16:34 Singapore time.
+    16: LowBackupBattery,
+    96: Doorbell,
+    112: Loitering,
+}
 
 
 def decode_payload(raw: bytes) -> Any | None:
@@ -117,29 +106,32 @@ def decode_payload(raw: bytes) -> Any | None:
         return None
 
 
-def parse_message(payload: Any) -> KaadasMessage | None:  # noqa: PLR0911
-    """Parse a decoded payload into a lock message.
+def parse_message(payload: Any) -> KaadasMessage | None:
+    """Return a semantic message, omitting records with only device metadata."""
+    parsed = parse_push_message(payload)
+    return parsed if isinstance(parsed, KaadasMessage) else None
 
-    Returns None for anything that is not a recognised lock event.
-    """
+
+def parse_push_message(payload: Any) -> DeviceMetadata | None:
+    """Decode a push payload, keeping metadata from unrecognized records."""
     if not isinstance(payload, dict):
         return None
-
-    # Newer locks (e.g. the Q20F Pro) use the "kiot" protocol. The messages
-    # carry a "cmd" ("event"/"report"/"action") and a "did" (the Wi-Fi module
-    # ID) instead of the older msgtype/func/eventtype/eventparams layout.
+    if payload.get("msgtype") == "event" and payload.get("func") == "wfevent":
+        return _parse_wfevent_message(payload)
     if "cmd" in payload and "did" in payload:
         return _parse_kiot_message(payload)
+    return None
 
-    # Older locks (e.g. the P30 Pro Max) use the "wfevent" protocol.
-    if payload.get("msgtype") != "event" or payload.get("func") != "wfevent":
-        return None
 
+def _parse_wfevent_message(payload: dict[str, Any]) -> DeviceMetadata | None:
+    """Parse a wfevent push message."""
     params = payload.get("eventparams")
     if not isinstance(params, dict):
-        params = {}
+        return None
 
-    common: dict[str, Any] = {
+    # Status reports use the lock body ID as lockId. Other messages may use
+    # the Wi-Fi module ID instead.
+    common = {
         "device_id": _to_str(payload.get("wfId")) or _to_str(params.get("sn")),
         "lock_id": _to_str(payload.get("lockId")),
         "lock_name": _to_str(payload.get("lockNickname")),
@@ -148,155 +140,139 @@ def parse_message(payload: Any) -> KaadasMessage | None:  # noqa: PLR0911
 
     match payload.get("eventtype"):
         case "lockInf":
-            return LockInfo(
+            status = LockStatus(
                 **common,
                 serial_number=_to_str(params.get("sn")),
                 model=_to_str(params.get("lockModel")),
                 error_code=_to_str(params.get("devErrCode")),
                 rssi=_to_int(params.get("RSSI")),
             )
+            if any(
+                value is not None
+                for value in (
+                    status.serial_number,
+                    status.model,
+                    status.error_code,
+                    status.rssi,
+                )
+            ):
+                return status
         case "record":
-            return LockRecord(
-                **common,
-                event_code=_to_int(params.get("eventCode")),
-                event_source=_to_int(params.get("eventSource")),
-                user_id=_to_int(params.get("userID")),
-                user_name=_to_str(payload.get("userNickName")),
-                credential_name=_to_str(payload.get("pwdNickName")),
-            )
+            event_code = _to_int(params.get("eventCode"))
+            event_source = _to_int(params.get("eventSource"))
+            if event_code == 2:
+                return Unlock(
+                    **common,
+                    method=_WFEVENT_UNLOCK_METHODS.get(event_source, "other"),
+                    method_code=event_source,
+                    user_id=_to_int(params.get("userID")),
+                    user_name=_to_str(payload.get("userNickName")),
+                    credential_name=_to_str(payload.get("pwdNickName")),
+                )
+            if event_code is not None and event_source is not None:
+                message_type = (
+                    Lock if event_code == 1 and event_source == 0 else DeviceMetadata
+                )
+                return message_type(**common)
         case "alarm":
-            return LockAlarm(
-                **common,
-                alarm_code=_to_int(params.get("alarmCode")),
-            )
+            alarm_code = _to_int(params.get("alarmCode"))
+            if alarm_code is not None:
+                notification = _WFEVENT_NOTIFICATIONS.get(alarm_code)
+                return (
+                    notification(**common)
+                    if notification is not None
+                    else Alarm(**common, alarm_code=alarm_code)
+                )
     return None
 
 
-def _parse_kiot_message(payload: dict[str, Any]) -> KaadasMessage | None:  # noqa: PLR0911
-    """Parse a kiot-protocol payload sent by newer locks.
-
-    Example (unlock)::
-
-        {"cmd": "event", "time": 1795098018, "msg_id": 16,
-         "body": {"service": "lock_service", "event": "e_unlock",
-                  "args": [{"name": "...", "value": 1795098018},
-                           {"name": "...", "value": 10},
-                           {"name": "...", "value": 102}]},
-         "did": "wyw6bh12w1r1z1ku760ryyy1"}
-
-    Example (lock)::
-
-        {"cmd": "event", "body": {"service": "lock_service", "event": "e_lock",
-                                  "args": [{"name": "...", "value": 1795098023},
-                                           {"name": "...", "value": 255}]},
-         "did": "wyw6bh12w1r1z1ku760ryyy1"}
-
-    For e_unlock the positional args are ``[timestamp, method, user_id]``; for
-    e_lock they are ``[timestamp, ...]``.
-    """
-    device_id = _to_str(payload.get("did"))
-    if device_id is None:
-        return None
-
-    body = payload.get("body")
-    if not isinstance(body, dict):
-        return None
-
+def _parse_kiot_message(payload: dict[str, Any]) -> DeviceMetadata | None:
+    """Parse a kiot push message."""
     cmd = payload.get("cmd")
+    device_id = _to_str(payload.get("did"))
+    body = payload.get("body")
+    if (
+        not isinstance(cmd, str)
+        or not cmd.strip()
+        or device_id is None
+        or not isinstance(body, dict)
+    ):
+        return None
 
+    common = {
+        "device_id": device_id,
+        "lock_id": None,
+        "lock_name": None,
+        "timestamp": _to_datetime(payload.get("time")),
+    }
     if cmd == "report":
-        # Status reports carry a list of per-service properties; the service
-        # is on each property, not on the body.
-        properties = body.get("properties")
-        if isinstance(properties, list):
-            for prop in properties:
-                if isinstance(prop, dict) and prop.get("service") == "battery_service":
-                    battery = _battery_level(prop)
-                    if battery is not None:
-                        return LockInfo(
-                            device_id=device_id,
-                            lock_id=None,
-                            lock_name=None,
-                            timestamp=_to_datetime(payload.get("time")),
-                            serial_number=None,
-                            model=None,
-                            error_code=None,
-                            rssi=None,
-                            battery=battery,
-                        )
-        return None
-
-    if cmd != "event" or body.get("service") != "lock_service":
-        return None
+        battery = _battery_level(body.get("properties"))
+        if battery is not None:
+            return LockStatus(**common, battery=battery)
 
     event = body.get("event")
-    args = body.get("args")
-    args = args if isinstance(args, list) else []
-    values = [_to_int(arg.get("value")) for arg in args if isinstance(arg, dict)]
+    if (
+        cmd != "event"
+        or event not in ("e_unlock", "e_lock", "e_doorbell")
+        or (event != "e_doorbell" and body.get("service") != "lock_service")
+    ):
+        return DeviceMetadata(**common)
 
+    args = body.get("args", [])
+    if not isinstance(args, list):
+        return None
+
+    # Unlock arguments are positional: timestamp, method and user ID.
+    # Lock and doorbell only use the timestamp.
+    common["timestamp"] = _to_datetime(_kiot_arg(args, 0)) or common["timestamp"]
     if event == "e_unlock":
-        timestamp = (
-            _to_datetime(values[0]) if values else _to_datetime(payload.get("time"))
+        method_code = _kiot_arg(args, 1)
+        return Unlock(
+            **common,
+            method=_KIOT_UNLOCK_METHODS.get(method_code, "other"),
+            method_code=method_code,
+            user_id=_kiot_arg(args, 2),
         )
-        return LockRecord(
-            device_id=device_id,
-            lock_id=None,
-            lock_name=None,
-            timestamp=timestamp,
-            event_code=RECORD_CODE_UNLOCKED,
-            event_source=values[1] if len(values) > 1 else None,
-            user_id=values[2] if len(values) > 2 else None,
-            user_name=None,
-            credential_name=None,
-        )
+    return (Lock if event == "e_lock" else Doorbell)(**common)
 
-    if event == "e_lock":
-        timestamp = (
-            _to_datetime(values[0]) if values else _to_datetime(payload.get("time"))
-        )
-        return LockRecord(
-            device_id=device_id,
-            lock_id=None,
-            lock_name=None,
-            timestamp=timestamp,
-            event_code=RECORD_CODE_LOCKED,
-            event_source=RECORD_SOURCE_LOCKED,
-            user_id=None,
-            user_name=None,
-            credential_name=None,
-        )
 
+def _kiot_arg(args: list[Any], index: int) -> int | None:
+    """Read one positional argument without shifting malformed entries."""
+    if index < len(args) and isinstance(arg := args[index], dict):
+        return _to_int(arg.get("value"))
     return None
 
 
-def _battery_level(prop: dict[str, Any]) -> int | None:
-    """Extract the battery percentage from a battery_service property.
-
-    The value is a nested list of cells, e.g.
-    ``[[{value: index}, {value: electricity}, {value: charging},
-    {value: cycles}]]``; the second cell holds the percentage.
-    """
-    value = prop.get("value")
-    if not isinstance(value, list) or not value or not isinstance(value[0], list):
-        return None
-    cells = value[0]
-    if len(cells) < 2 or not isinstance(cells[1], dict):
-        return None
-    return _to_int(cells[1].get("value"))
+def _battery_level(properties: Any) -> int | None:
+    """Read the percentage from the second cell of a battery_service row."""
+    if isinstance(properties, list):
+        for prop in properties:
+            if not isinstance(prop, dict) or prop.get("service") != "battery_service":
+                continue
+            rows = prop.get("value")
+            if not isinstance(rows, list) or not rows:
+                continue
+            cells = rows[0]
+            if isinstance(cells, list) and (battery := _kiot_arg(cells, 1)) is not None:
+                return battery
+    return None
 
 
 def _to_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
+    if isinstance(value, str):
+        return value.strip() or None
+    return str(value) if type(value) is int else None
 
 
 def _to_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and _DECIMAL_INTEGER.fullmatch(value):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _to_datetime(value: Any) -> datetime | None:

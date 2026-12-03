@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import logging
 from typing import Any
 
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
@@ -28,15 +27,15 @@ from .const import (
     Region,
 )
 from .protocol import (
+    DeviceMetadata,
     KaadasMessage,
-    LockAlarm,
-    LockInfo,
-    LockRecord,
+    Lock,
+    LockEvent,
+    LockStatus,
+    Unlock,
     decode_payload,
-    parse_message,
+    parse_push_message,
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 type KaadasConfigEntry = ConfigEntry[KaadasHub]
 
@@ -72,7 +71,7 @@ class KaadasHub:
     - signal_new_device: a lock was seen for the first time
     - signal_connection: the cloud connection went up or down
     - signal_device_update(device_id): the lock's state changed
-    - signal_device_event(device_id): the lock reported a record or alarm
+    - signal_device_event(device_id): the lock reported an event for an entity
 
     The broker keeps a persistent session and replays queued messages right
     after each connect. Messages arriving within REPLAY_WINDOW of a connect
@@ -93,8 +92,8 @@ class KaadasHub:
         )
         self._device_id_by_lock_id: dict[str, str] = {}
         self._replay_until: datetime | None = None
-        # Events received before the event entities subscribed.
-        self._pending_events: list[tuple[str, KaadasMessage]] | None = []
+        self._pending_events: list[tuple[str, LockEvent]] | None = []
+        self._discovering_events: dict[str, list[LockEvent]] = {}
         self._client = KaadasMqttClient(
             hass,
             host=ENDPOINTS[Region(entry.data[CONF_REGION])].mqtt_host,
@@ -125,7 +124,7 @@ class KaadasHub:
         return f"{DOMAIN}_{self.entry.entry_id}_update_{device_id}"
 
     def signal_device_event(self, device_id: str) -> str:
-        """Return the signal sent when a lock reports a record or alarm."""
+        """Return the signal sent when a lock reports an event for an entity."""
         return f"{DOMAIN}_{self.entry.entry_id}_event_{device_id}"
 
     async def async_start(self) -> None:
@@ -142,7 +141,13 @@ class KaadasHub:
         """Deliver events held back until the event entities subscribed."""
         pending, self._pending_events = self._pending_events, None
         for device_id, message in pending or ():
-            self._send_event(device_id, message)
+            self._deliver_event(device_id, message)
+
+    @callback
+    def async_finish_device_discovery(self, device_id: str) -> None:
+        """Deliver events held until a newly discovered lock's entities are added."""
+        for message in self._discovering_events.pop(device_id, ()):
+            self._deliver_event(device_id, message)
 
     @callback
     def async_restore_lock_state(
@@ -169,6 +174,7 @@ class KaadasHub:
     def async_remove_device(self, device_id: str) -> None:
         """Forget a lock removed by the user."""
         self.devices.pop(device_id, None)
+        self._discovering_events.pop(device_id, None)
         for lock_id, known_id in list(self._device_id_by_lock_id.items()):
             if known_id == device_id:
                 del self._device_id_by_lock_id[lock_id]
@@ -200,70 +206,68 @@ class KaadasHub:
             )
         )
 
-        message = parse_message(payload)
-        if message is None:
+        metadata = parse_push_message(payload)
+        if metadata is None or (device_id := self._resolve_device_id(metadata)) is None:
             return
 
-        device_id = self._resolve_device_id(message)
-        if device_id is None:
-            _LOGGER.debug("Ignoring message without a known device: %s", payload)
-            return
-
+        message = metadata if isinstance(metadata, KaadasMessage) else None
         state = self.devices.get(device_id)
         is_new = state is None
         if state is None:
-            if not self.discovery_enabled:
+            if message is None or not self.discovery_enabled:
                 return
             state = self.devices[device_id] = DeviceState(device_id=device_id)
+
+        if metadata.lock_id is not None:
+            self._device_id_by_lock_id[metadata.lock_id] = device_id
 
         may_be_replay = (
             self._replay_until is not None and received_at <= self._replay_until
         )
-        is_replay = may_be_replay and _age(message, received_at) > MAX_EVENT_AGE
+        is_replay = may_be_replay and _age(metadata, received_at) > MAX_EVENT_AGE
         if is_replay:
             self._replay_until = received_at + REPLAY_WINDOW
         registry_fields = (state.serial_number, state.name, state.model)
-        _apply_message(state, message, received_at, may_be_replay)
+        if metadata.lock_name is not None:
+            state.name = metadata.lock_name
+        if message is not None:
+            _apply_message(state, message, received_at, may_be_replay)
         if is_new or registry_fields != (state.serial_number, state.name, state.model):
             self._update_device_registry(state)
 
         if is_new:
+            self._discovering_events[device_id] = []
             async_dispatcher_send(self.hass, self.signal_new_device, device_id)
-        else:
+        elif isinstance(message, Lock | Unlock | LockStatus):
             async_dispatcher_send(self.hass, self.signal_device_update(device_id))
 
-        if not isinstance(message, LockRecord | LockAlarm):
-            return
-        if is_replay:
-            _LOGGER.debug("Not firing an event for a replayed message: %s", payload)
-            return
+        if isinstance(message, LockEvent) and not is_replay:
+            self._deliver_event(device_id, message)
+
+    @callback
+    def _deliver_event(self, device_id: str, message: LockEvent) -> None:
         if self._pending_events is not None:
             self._pending_events.append((device_id, message))
+        elif (pending := self._discovering_events.get(device_id)) is not None:
+            pending.append(message)
         else:
-            self._send_event(device_id, message)
+            async_dispatcher_send(
+                self.hass, self.signal_device_event(device_id), message
+            )
 
     @callback
-    def _send_event(self, device_id: str, message: KaadasMessage) -> None:
-        async_dispatcher_send(self.hass, self.signal_device_event(device_id), message)
-
-    @callback
-    def _resolve_device_id(self, message: KaadasMessage) -> str | None:
-        """Return the device ID, falling back to one learned from a lock ID.
-
-        A lock reports more than one lock ID, so every one seen is remembered.
-        """
-        if message.device_id is not None:
-            if message.lock_id is not None:
-                self._device_id_by_lock_id[message.lock_id] = message.device_id
-            return message.device_id
-        if message.lock_id is not None:
-            return self._device_id_by_lock_id.get(message.lock_id)
+    def _resolve_device_id(self, metadata: DeviceMetadata) -> str | None:
+        """Return the device ID, falling back to one learned from a lock ID."""
+        if metadata.device_id is not None:
+            return metadata.device_id
+        if metadata.lock_id is not None:
+            return self._device_id_by_lock_id.get(metadata.lock_id)
         return None
 
     @callback
     def _update_device_registry(self, state: DeviceState) -> None:
-        # Status reports carry no nickname; records usually do and rename the
-        # device later. A name set by the user is kept separately by HA.
+        # Status reports carry no nickname; later unlock or lock events usually
+        # do and rename the device. A name set by the user is kept separately by HA.
         fields: dict[str, Any] = {"name": state.name or f"Kaadas {state.device_id}"}
         if state.model is not None:
             fields["model"] = state.model
@@ -302,11 +306,8 @@ def _apply_message(
     may_be_replay: bool,
 ) -> None:
     """Fold one message into the lock's state."""
-    if message.lock_name is not None:
-        state.name = message.lock_name
-
     match message:
-        case LockInfo():
+        case LockStatus():
             if message.serial_number is not None:
                 state.serial_number = message.serial_number
             if message.model is not None:
@@ -317,9 +318,9 @@ def _apply_message(
                 state.rssi = message.rssi
             if message.battery is not None:
                 state.battery = message.battery
-        case LockRecord() if message.is_lock or message.is_unlock:
+        case Lock() | Unlock():
             # Timestamps have whole-second precision. Clamping to the receipt
-            # time keeps a lock clock running ahead from making later records
+            # time keeps a lock clock running ahead from making later operations
             # look old.
             received_second = received_at.replace(microsecond=0)
             changed_at = min(message.timestamp or received_second, received_second)
@@ -329,11 +330,11 @@ def _apply_message(
                 and changed_at < state.lock_changed_at
             ):
                 return
-            state.is_locked = message.is_lock
+            state.is_locked = isinstance(message, Lock)
             state.lock_changed_at = changed_at
 
 
-def _age(message: KaadasMessage, received_at: datetime) -> timedelta:
+def _age(message: DeviceMetadata, received_at: datetime) -> timedelta:
     """Return how long ago the lock sent the message; zero if unknown."""
     if message.timestamp is None:
         return timedelta(0)
