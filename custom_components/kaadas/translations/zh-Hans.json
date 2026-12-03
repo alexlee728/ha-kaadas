@@ -50,12 +50,24 @@
       "unlock": {
         "name": "开锁",
         "state_attributes": {
+          "method_code": {
+            "name": "开门方式代码"
+          },
+          "user": {
+            "name": "用户"
+          },
+          "user_id": {
+            "name": "用户编号"
+          },
+          "credential": {
+            "name": "凭证"
+          },
           "event_type": {
             "state": {
               "fingerprint": "指纹",
               "face": "人脸",
               "visitor": "访客",
-              "mechanical_key": "机械钥匙",
+              "mechanical_opening": "机械方式开门",
               "open_button": "室内开门键",
               "other": "其他"
             }
@@ -78,6 +90,16 @@
           "event_type": {
             "state": {
               "loitering": "有人逗留"
+            }
+          }
+        }
+      },
+      "low_backup_battery": {
+        "name": "小电池电量低",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "low_backup_battery": "小电池电量低"
             }
           }
         }

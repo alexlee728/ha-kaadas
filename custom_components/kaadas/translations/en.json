@@ -50,12 +50,24 @@
       "unlock": {
         "name": "Unlock",
         "state_attributes": {
+          "method_code": {
+            "name": "Method code"
+          },
+          "user": {
+            "name": "User"
+          },
+          "user_id": {
+            "name": "User ID"
+          },
+          "credential": {
+            "name": "Credential"
+          },
           "event_type": {
             "state": {
               "fingerprint": "Fingerprint",
               "face": "Face",
               "visitor": "Visitor",
-              "mechanical_key": "Mechanical key",
+              "mechanical_opening": "Mechanical opening",
               "open_button": "Open button",
               "other": "Other"
             }
@@ -78,6 +90,16 @@
           "event_type": {
             "state": {
               "loitering": "Loitering"
+            }
+          }
+        }
+      },
+      "low_backup_battery": {
+        "name": "Low backup battery",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "low_backup_battery": "Low backup battery"
             }
           }
         }
